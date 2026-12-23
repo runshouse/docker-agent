@@ -11,11 +11,16 @@ import (
 	"os/exec"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/docker/docker-agent/pkg/concurrent"
 	"github.com/docker/docker-agent/pkg/telemetry/genai"
 	"github.com/docker/docker-agent/pkg/tools/lifecycle"
 )
+
+// defaultShutdownTimeout is how long a server gets to answer "shutdown"
+// before it is killed.
+const defaultShutdownTimeout = 5 * time.Second
 
 // lspConnector adapts the LSP server lifecycle to lifecycle.Connector. It
 // spawns the server process, runs the initialize/initialized handshake,
@@ -91,6 +96,8 @@ func spawnLSPProcess(callerCtx context.Context, h *lspHandler) (*lspProcess, err
 	cmd.Env = append(os.Environ(), h.env...)
 	cmd.Env = append(cmd.Env, genai.InjectTraceContextEnv(callerCtx)...)
 	cmd.Dir = h.workingDir
+	// A wrapper's children can keep the pipes open after the server dies.
+	cmd.WaitDelay = time.Second
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -235,7 +242,8 @@ func (s *lspSession) startWait() {
 		go func() {
 			defer close(s.waitDone)
 			err := s.cmd.Wait()
-			if err == nil {
+			// ErrWaitDelay means a clean exit with the pipes still held open.
+			if err == nil || errors.Is(err, exec.ErrWaitDelay) {
 				return
 			}
 			// An *exec.ExitError after a signal-induced shutdown
@@ -257,6 +265,14 @@ func (s *lspSession) Close(ctx context.Context) error {
 	}
 
 	slog.DebugContext(ctx, "Stopping LSP server")
+
+	// Killing the process unblocks both the handshake below and any request
+	// still holding h.mu while it waits for a reply.
+	kill := time.AfterFunc(s.h.shutdownTimeout, func() {
+		slog.WarnContext(ctx, "LSP server did not shut down in time, killing it", "command", s.h.command)
+		s.processCancel()
+	})
+	defer kill.Stop()
 
 	// Hold h.mu across the entire teardown (shutdown handshake AND state
 	// clearing) so a concurrent per-request method can't slip in between

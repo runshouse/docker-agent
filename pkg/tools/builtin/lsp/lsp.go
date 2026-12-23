@@ -91,6 +91,8 @@ type lspHandler struct {
 	workingDir string
 	fileTypes  []string // Empty = all files
 
+	shutdownTimeout time.Duration
+
 	// State tracking
 	diagnosticsMu      sync.RWMutex
 	diagnostics        map[string][]lspDiagnostic
@@ -391,6 +393,8 @@ func New(command string, args, env []string, workingDir string, policy ...lifecy
 		workingDir:  workingDir,
 		diagnostics: make(map[string][]lspDiagnostic),
 		openFiles:   make(map[string]int),
+
+		shutdownTimeout: defaultShutdownTimeout,
 	}
 	base := lifecycle.Policy{}
 	if len(policy) > 0 {
